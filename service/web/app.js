@@ -27,6 +27,8 @@
       '<svg class="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>',
     alert:
       '<svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/></svg>',
+    info:
+      '<svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/></svg>',
   };
 
   const BADGE_TONES = {
@@ -342,6 +344,18 @@
     if (detail.hint) {
       body.append(el("p", "mt-2 text-xs leading-5 text-red-700/70", detail.hint));
     }
+    if (Array.isArray(detail.dependencies) && detail.dependencies.length) {
+      const row = el("div", "mt-3 flex flex-wrap items-center gap-1.5");
+      row.append(
+        el(
+          "span",
+          "text-[10px] font-semibold uppercase tracking-wider text-red-700/60",
+          "Investigate",
+        ),
+      );
+      for (const dependency of detail.dependencies) row.append(badge(dependency, "amber"));
+      body.append(row);
+    }
     if (error.status) {
       body.append(el("p", "mt-2 font-mono text-[10px] text-red-700/50", `HTTP ${error.status}`));
     }
@@ -407,6 +421,60 @@
     summaryRight.append(source, copyAll, downloadAll);
     summary.append(summaryLeft, summaryRight);
     wrap.append(summary);
+
+    // ---- Dependency / warning notice
+    const missing = Array.isArray(data.missing_dependencies) ? data.missing_dependencies : [];
+    const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+    if (missing.length || warnings.length) {
+      const notice = el(
+        "div",
+        "flex gap-3 rounded-xl border p-4 " +
+          (missing.length
+            ? "border-amber-200 bg-amber-50/70"
+            : "border-zinc-200 bg-white"),
+      );
+      const mark = el("span", missing.length ? "mt-0.5 text-amber-500" : "mt-0.5 text-zinc-400");
+      mark.append(icon("info"));
+      const bodyBox = el("div", "min-w-0 flex-1");
+      if (missing.length) {
+        bodyBox.append(
+          el(
+            "p",
+            "text-xs font-semibold text-amber-900",
+            `Optional scraping dependencies unavailable: ${missing.join(", ")}`,
+          ),
+          el(
+            "p",
+            "mt-0.5 text-[11px] leading-5 text-amber-800/80",
+            "Results may be incomplete. Investigate enabling them in the deployment to overcome this.",
+          ),
+        );
+      } else {
+        bodyBox.append(
+          el(
+            "p",
+            "text-xs font-semibold text-zinc-700",
+            `${warnings.length} library ${plural(warnings.length, "warning", "warnings")}`,
+          ),
+        );
+      }
+      if (warnings.length) {
+        const details = el("details", "mt-2");
+        details.append(
+          el("summary", "cursor-pointer text-[11px] font-medium text-zinc-500", "Show warnings"),
+        );
+        const list = el("ul", "mt-1.5 space-y-1");
+        for (const warning of warnings) {
+          list.append(
+            el("li", "break-words font-mono text-[10px] leading-4 text-zinc-500", warning),
+          );
+        }
+        details.append(list);
+        bodyBox.append(details);
+      }
+      notice.append(mark, bodyBox);
+      wrap.append(notice);
+    }
 
     // ---- Toolbar: tabs + filter
     const toolbar = el("div", "flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between");

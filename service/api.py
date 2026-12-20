@@ -17,9 +17,12 @@ import ipaddress
 import logging
 import math
 import os
+import re
+import threading
 import time
 import uuid
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -32,7 +35,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from ats_scrapers import __version__ as LIBRARY_VERSION
+from ats_scrapers import __version__ as library_version
 from ats_scrapers import get_scraper_for_url, resolve_careers_url
 from ats_scrapers.exceptions import ATSScrapersError
 
@@ -114,6 +117,7 @@ class ApiError(Exception):
         message: str,
         hint: str | None = None,
         headers: dict[str, str] | None = None,
+        dependencies: list[str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -121,6 +125,96 @@ class ApiError(Exception):
         self.message = message
         self.hint = hint
         self.headers = headers or {}
+        self.dependencies = dependencies or []
+
+
+# ---------------------------------------------------------------------------
+# Optional scraping dependencies
+# ---------------------------------------------------------------------------
+
+# The image installs the lightweight scraper dependencies only. When a board
+# fails (or silently skips work) because httpcloak / cloakbrowser / playwright
+# is missing, the response must say so: otherwise the potential fix is easily
+# forgotten. Patterns match the library's own error and warning wording.
+_OPTIONAL_DEPENDENCIES: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
+    (re.compile(r"httpcloak", re.IGNORECASE), ("httpcloak",)),
+    (
+        re.compile(r"cloakbrowser|browser required|playwright", re.IGNORECASE),
+        ("cloakbrowser", "playwright"),
+    ),
+)
+
+_DEPENDENCY_SETUP = {
+    "httpcloak": "add httpcloak to service/requirements.txt",
+    "cloakbrowser": (
+        "add cloakbrowser + playwright to service/requirements.txt (and Chromium's "
+        "system libraries to the Dockerfile)"
+    ),
+    "playwright": (
+        "add cloakbrowser + playwright to service/requirements.txt (and Chromium's "
+        "system libraries to the Dockerfile)"
+    ),
+}
+
+
+def _missing_dependencies(text: str) -> list[str]:
+    """Optional dependency names mentioned in an error or warning message."""
+    found: list[str] = []
+    for pattern, names in _OPTIONAL_DEPENDENCIES:
+        if pattern.search(text):
+            for name in names:
+                if name not in found:
+                    found.append(name)
+    return found
+
+
+def _dependency_hint(dependencies: list[str]) -> str | None:
+    if not dependencies:
+        return None
+    steps = " and ".join(dict.fromkeys(_DEPENDENCY_SETUP[d] for d in dependencies))
+    return (
+        "This board needs optional scraping dependencies that are not enabled in "
+        f"this deployment: {', '.join(dependencies)}. Investigate enabling them to "
+        f"overcome this error - {steps}."
+    )
+
+
+_SCRAPE_SCOPE: ContextVar[str | None] = ContextVar("ats_scrape_scope", default=None)
+
+
+class _WarningCollector(logging.Handler):
+    """Collect ``ats_scrapers`` warnings emitted during one scrape.
+
+    The library logs (rather than raises) when a browser-backed scraper is
+    skipped, so its warnings are the only signal that a result is incomplete.
+    Records are scoped per request so concurrent scrapes don't mix.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self._messages: dict[str, list[str]] = {}
+        self._lock = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        scope = _SCRAPE_SCOPE.get()
+        if scope is None:
+            return
+        try:
+            message = record.getMessage()
+        except Exception:
+            return
+        with self._lock:
+            bucket = self._messages.setdefault(scope, [])
+            if message not in bucket and len(bucket) < 25:
+                bucket.append(message)
+
+    def drain(self, scope: str) -> list[str]:
+        with self._lock:
+            return self._messages.pop(scope, [])
+
+
+_WARNING_COLLECTOR = _WarningCollector()
+logging.getLogger("ats_scrapers").addHandler(_WARNING_COLLECTOR)
 
 
 # ---------------------------------------------------------------------------
@@ -282,6 +376,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
         if exc.hint:
             body["error"]["hint"] = exc.hint
+        if exc.dependencies:
+            body["error"]["dependencies"] = exc.dependencies
         headers = dict(exc.headers)
         headers["X-Request-ID"] = getattr(request.state, "request_id", "")
         return JSONResponse(body, status_code=exc.status_code, headers=headers)
@@ -327,14 +423,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/health", tags=["meta"], summary="Liveness probe")
     async def health() -> dict[str, Any]:
-        return {"status": "ok", "library_version": LIBRARY_VERSION}
+        return {"status": "ok", "library_version": library_version}
 
     @app.get("/api", tags=["meta"], summary="Service information")
     async def api_info() -> dict[str, Any]:
         return {
             "name": "ats-scrapers API",
             "service_version": SERVICE_VERSION,
-            "library_version": LIBRARY_VERSION,
+            "library_version": library_version,
             "docs": "/api/docs",
             "endpoints": {
                 "POST /api/scrape": "Scrape a careers URL (requires API key).",
@@ -345,7 +441,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/validate", tags=["auth"], summary="Validate an API key")
     async def validate(api_key: str = Depends(require_api_key)) -> dict[str, Any]:
-        return {"ok": True, "valid": True, "library_version": LIBRARY_VERSION}
+        return {"ok": True, "valid": True, "library_version": library_version}
 
     @app.post("/api/scrape", tags=["scrape"], summary="Scrape an ATS careers URL")
     async def scrape(
@@ -386,39 +482,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             urlparse(url).hostname,
         )
         started = time.perf_counter()
+        jobs: list[Any] = []
+        failure: Exception | None = None
+        token = _SCRAPE_SCOPE.set(request_id)
         try:
             async with semaphore:
-                scraper = get_scraper_for_url(
-                    url, include_descriptions=body.include_descriptions
+                scraper = get_scraper_for_url(url, include_descriptions=body.include_descriptions)
+                jobs = await asyncio.wait_for(scraper.afetch(), timeout=settings.scrape_timeout)
+        except Exception as exc:
+            failure = exc
+        finally:
+            _SCRAPE_SCOPE.reset(token)
+            warnings = _WARNING_COLLECTOR.drain(request_id)
+
+        dependencies = _missing_dependencies(
+            " ".join([str(failure) if failure is not None else "", *warnings])
+        )
+        dependency_hint = _dependency_hint(dependencies)
+        if dependency_hint:
+            logger.warning(
+                "scrape dependency hint id=%s ats=%s deps=%s",
+                request_id,
+                ats,
+                ",".join(dependencies),
+            )
+
+        if failure is not None:
+            if isinstance(failure, TimeoutError):
+                logger.warning("scrape timeout id=%s ats=%s", request_id, ats)
+                raise ApiError(
+                    504,
+                    "timeout",
+                    f"The ATS did not finish within {int(settings.scrape_timeout)}s.",
+                    "Some boards are large or slow. Try again, or paste a more specific board URL.",
                 )
-                jobs = await asyncio.wait_for(
-                    scraper.afetch(), timeout=settings.scrape_timeout
+            if isinstance(failure, ATSScrapersError):
+                logger.warning("scrape failed id=%s ats=%s error=%r", request_id, ats, str(failure))
+                raise ApiError(
+                    502,
+                    "scrape_failed",
+                    str(failure) or failure.__class__.__name__,
+                    dependency_hint
+                    or (
+                        "The board may be blocking requests, empty, or no longer on "
+                        "that URL. Open the URL in a browser to check."
+                    ),
+                    dependencies=dependencies,
                 )
-        except TimeoutError as exc:
-            logger.warning("scrape timeout id=%s ats=%s", request_id, ats)
-            raise ApiError(
-                504,
-                "timeout",
-                f"The ATS did not finish within {int(settings.scrape_timeout)}s.",
-                "Some boards are large or slow. Try again, or paste a more specific board URL.",
-            ) from exc
-        except ATSScrapersError as exc:
-            logger.warning("scrape failed id=%s ats=%s error=%r", request_id, ats, str(exc))
-            raise ApiError(
-                502,
-                "scrape_failed",
-                str(exc) or exc.__class__.__name__,
-                "The board may be blocking requests, empty, or no longer on that URL. "
-                "Open the URL in a browser to check.",
-            ) from exc
-        except Exception as exc:  # noqa: BLE001 - never leak a traceback to the client
-            logger.exception("scrape crashed id=%s ats=%s", request_id, ats)
+            if isinstance(failure, ModuleNotFoundError) and dependency_hint:
+                logger.warning(
+                    "scrape missing dependency id=%s ats=%s module=%s",
+                    request_id,
+                    ats,
+                    failure.name,
+                )
+                raise ApiError(
+                    502,
+                    "scrape_failed",
+                    f"Missing Python package: {failure.name or failure}.",
+                    dependency_hint,
+                    dependencies=dependencies,
+                )
+            logger.error("scrape crashed id=%s ats=%s", request_id, ats, exc_info=failure)
             raise ApiError(
                 500,
                 "internal_error",
                 "The scrape crashed unexpectedly.",
                 "Try again; if it keeps happening the URL may hit an unsupported edge case.",
-            ) from exc
+            )
 
         duration_ms = round((time.perf_counter() - started) * 1000)
         payload = [job.model_dump(mode="json") for job in jobs]
@@ -432,21 +563,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             len(jobs),
             duration_ms,
         )
-        return JSONResponse(
-            {
-                "ok": True,
-                "request_id": request_id,
-                "source_url": url,
-                "ats": ats,
-                "slug": resolved.slug,
-                "count": len(payload),
-                "total_count": len(jobs),
-                "duration_ms": duration_ms,
-                "library_version": LIBRARY_VERSION,
-                "include_descriptions": body.include_descriptions,
-                "jobs": payload,
-            }
-        )
+        result: dict[str, Any] = {
+            "ok": True,
+            "request_id": request_id,
+            "source_url": url,
+            "ats": ats,
+            "slug": resolved.slug,
+            "count": len(payload),
+            "total_count": len(jobs),
+            "duration_ms": duration_ms,
+            "library_version": library_version,
+            "include_descriptions": body.include_descriptions,
+            "warnings": warnings,
+            "jobs": payload,
+        }
+        if dependencies:
+            result["missing_dependencies"] = dependencies
+        return JSONResponse(result)
 
     # --- Static testbench -------------------------------------------------
 

@@ -15,6 +15,8 @@ service/
   api.py             FastAPI app: auth, scraping, static testbench
   requirements.txt   service + scraper runtime dependencies
   Dockerfile         image used by Coolify (build from the repo root)
+  tests/
+    test_api.py      dependency call-out behaviour
   web/
     index.html       testbench markup
     app.js           testbench logic (vanilla JS)
@@ -69,9 +71,15 @@ Success response:
   "duration_ms": 662,
   "library_version": "0.4.0",
   "include_descriptions": false,
+  "warnings": [],
   "jobs": [{ "global_id": "ashby:…", "title": "…", "company": "…", "…": "…" }]
 }
 ```
+
+`warnings` holds the library's own warnings for this scrape (capped at 25).
+When one of them points at an optional dependency that is not installed,
+the response also carries `missing_dependencies` (e.g. `["httpcloak"]`), so
+an incomplete result is never silent.
 
 Errors always use one shape, with an HTTP status that matches the `code`:
 
@@ -91,6 +99,24 @@ Errors always use one shape, with an HTTP status that matches the `code`:
 | 429    | `rate_limited`     | per-key rate limit exceeded (see `Retry-After`)    |
 | 502    | `scrape_failed`    | the ATS errored, blocked us, or the board is empty |
 | 504    | `timeout`          | the scrape exceeded `ATS_SCRAPE_TIMEOUT`           |
+
+When a failure involves an optional dependency, `error.dependencies` lists
+it and `error.hint` says to investigate enabling it.
+
+### Optional scraping dependencies
+
+The image installs the lightweight scraper stack only (see
+`requirements.txt`). `httpcloak`, `cloakbrowser` and `playwright` are
+optional: they help with load balancers that block plain HTTP clients and
+with browser-backed boards. The API never hides their absence:
+
+- an error caused by one of them gets a hint naming it and the fix;
+- a scrape that skipped work because of one returns `missing_dependencies`
+  next to its `warnings`, and the testbench shows an amber notice.
+
+To enable them, add the packages to `service/requirements.txt` (the browser
+stack also needs Chromium's system libraries in the `Dockerfile`) and
+redeploy.
 
 ### Other routes
 
@@ -152,9 +178,9 @@ with health check `GET http://127.0.0.1:3000/health`.
 
 Notes on the image:
 
-- Browser-backed scrapers (Tesla, Meta, some Avature boards) are not
-  available: the image skips `cloakbrowser`, `playwright` and `httpcloak`.
-  Everything else works; those URLs return a clear `scrape_failed` error.
+- Browser-backed scrapers (Tesla, Meta, some Avature boards) may be skipped:
+  the image omits `cloakbrowser`, `playwright` and `httpcloak`. The API
+  reports this rather than hiding it (see "Optional scraping dependencies").
 - `ATS_API_KEYS` is injected by Coolify, never baked into the image.
 
 ## Fork strategy
