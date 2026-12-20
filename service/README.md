@@ -12,7 +12,7 @@ the source repository can be merged cleanly (see "Fork strategy" below).
 
 ```
 service/
-  main.py            FastAPI app: auth, scraping, static testbench
+  api.py             FastAPI app: auth, scraping, static testbench
   requirements.txt   service + scraper runtime dependencies
   Dockerfile         image used by Coolify (build from the repo root)
   web/
@@ -123,7 +123,7 @@ python -m venv .venv && . .venv/bin/activate
 pip install -e .
 pip install -r service/requirements.txt
 export ATS_API_KEYS=ats_dev_key
-uvicorn service.main:app --reload --port 3000
+python -m uvicorn service.api:app --reload --port 3000
 ```
 
 Open http://127.0.0.1:3000/ and paste the key into the testbench.

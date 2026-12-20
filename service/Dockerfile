@@ -37,4 +37,4 @@ USER app
 
 EXPOSE 3000
 
-CMD ["sh", "-c", "exec uvicorn service.main:app --host 0.0.0.0 --port ${PORT:-3000}"]
+CMD ["sh", "-c", "exec python -m uvicorn --app-dir /app service.api:app --host 0.0.0.0 --port ${PORT:-3000}"]
