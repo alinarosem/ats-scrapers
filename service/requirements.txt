@@ -1,0 +1,17 @@
+# Runtime dependencies of the API service.
+#
+# The scraper extras are listed one by one instead of installing
+# `ats-scrapers[scrapers]`: that extra also pulls httpcloak, cloakbrowser and
+# playwright, the browser-impersonation stack used only by a handful of
+# scrapers (Tesla, Meta, some Avature boards). Those are heavy, download a
+# browser at runtime, and httpcloak is not available on every platform.
+# Without them the rest of the library works normally and browser-backed
+# scrapers fail with a clear "browser required" error.
+aiohttp>=3.9
+beautifulsoup4>=4.12
+html2text>=2024.0
+pycryptodome>=3.20
+pypdf>=7.3
+
+fastapi>=0.115
+uvicorn>=0.30
