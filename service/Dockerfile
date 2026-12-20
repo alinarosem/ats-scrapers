@@ -15,6 +15,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Coolify's container health probe runs curl inside the container against
+# /health; python:slim ships neither curl nor wget.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends curl \
+ && rm -rf /var/lib/apt/lists/*
+
 # Install the library first: it changes rarely, so edits to the service only
 # invalidate the layers below.
 COPY pyproject.toml README.md ./
